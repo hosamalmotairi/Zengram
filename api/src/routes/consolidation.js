@@ -7,13 +7,22 @@ export const consolidationRouter = Router();
 // POST /consolidate — Trigger consolidation (async by default, ?sync=true for blocking)
 consolidationRouter.post('/', async (req, res) => {
   try {
+    // dry_run was previously accepted and silently ignored — callers believed
+    // they were previewing while the run rewrote their memories. Validate it
+    // like any other input so a bad value fails loudly instead.
+    const { dry_run } = req.body || {};
+    if (dry_run !== undefined && dry_run !== null && typeof dry_run !== 'boolean') {
+      return res.status(400).json({ error: 'dry_run must be a boolean' });
+    }
+    const dryRun = dry_run === true;
+
     if (req.query.sync === 'true') {
       // Legacy blocking mode
-      const result = await runConsolidation();
+      const result = await runConsolidation({ dryRun });
       return res.json(result);
     }
     // Async mode — return job ID immediately
-    const job = startConsolidationJob();
+    const job = startConsolidationJob({ dryRun });
     if (job.status === 'skipped') {
       return res.status(409).json(job);
     }

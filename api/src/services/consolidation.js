@@ -1,13 +1,13 @@
 import crypto from 'crypto';
 import { contentHash as hashContent, scrubCredentials } from './scrub.js';
 import { complete, getLLMInfo } from './llm/interface.js';
-import { scrollPoints, updatePointPayload, upsertPoint, findByPayload, searchPoints } from './pgvector.js';
+import { scrollPoints, updatePointPayload as _updatePointPayload, upsertPoint as _upsertPoint, findByPayload, searchPoints } from './pgvector.js';
 import { embed } from './embedders/interface.js';
 import {
   isEntityStoreAvailable, isStoreAvailable, createEntity, findEntity, linkEntityToMemory,
   upsertAlias, loadAllAliases,
 } from './stores/interface.js';
-import { isKeywordSearchAvailable, indexMemory } from './keyword-search.js';
+import { isKeywordSearchAvailable, indexMemory as _indexMemory } from './keyword-search.js';
 import { loadAliasCache, addToAliasCache } from './entities.js';
 import { VALID_IMPORTANCE } from '../middleware/validate.js';
 import {
@@ -23,6 +23,20 @@ const SEMANTIC_DEDUP_THRESHOLD = 0.92; // Skip if existing memory is >92% simila
 
 let lastRunAt = null;
 let isRunning = false;
+
+// --- Dry-run gate ---------------------------------------------------------
+// runConsolidation({ dryRun: true }) computes and reports exactly what a real
+// run would change, without writing any of it. Every write the engine performs
+// goes through one of the wrappers below, so a new write path is only ever
+// dry-run-safe if it is added here too.
+//
+// A module-scoped flag is safe because consolidation is single-flight: the
+// isRunning guard rejects a second run before this is ever read.
+let dryRun = false;
+
+const upsertPoint = (...args) => (dryRun ? Promise.resolve() : _upsertPoint(...args));
+const updatePointPayload = (...args) => (dryRun ? Promise.resolve() : _updatePointPayload(...args));
+const indexMemory = (...args) => (dryRun ? Promise.resolve() : _indexMemory(...args));
 
 // jobId → { status, startedAt, result, error }
 const jobs = new Map();
@@ -85,12 +99,13 @@ Rules:
 MEMORIES TO ANALYZE:
 `;
 
-export async function runConsolidation() {
+export async function runConsolidation(options = {}) {
   if (isRunning) {
     return { status: 'skipped', reason: 'Consolidation already running' };
   }
 
   isRunning = true;
+  dryRun = options.dryRun === true;
   const startTime = Date.now();
 
   try {
@@ -105,7 +120,7 @@ export async function runConsolidation() {
 
     if (points.length === 0) {
       isRunning = false;
-      lastRunAt = new Date().toISOString();
+      if (!dryRun) lastRunAt = new Date().toISOString();
       return { status: 'complete', memories_processed: 0, message: 'No unconsolidated memories found' };
     }
 
@@ -164,7 +179,7 @@ export async function runConsolidation() {
     }
 
     const duration = Date.now() - startTime;
-    lastRunAt = new Date().toISOString();
+    if (!dryRun) lastRunAt = new Date().toISOString();
     isRunning = false;
 
     const summary = {
@@ -181,6 +196,7 @@ export async function runConsolidation() {
       errors: errors.length > 0 ? errors : undefined,
       duration_ms: duration,
       llm: getLLMInfo(),
+      dry_run: dryRun,
     };
 
     // Refresh alias cache after consolidation (new aliases may have been discovered)
@@ -208,6 +224,10 @@ export async function runConsolidation() {
   } catch (err) {
     isRunning = false;
     throw err;
+  } finally {
+    // Covers every exit: the early returns above, the normal path, and the
+    // rethrow — a stuck flag would silently no-op the next real run.
+    dryRun = false;
   }
 }
 
@@ -339,7 +359,7 @@ async function consolidateBatch(points, clientId) {
 
     if (isStoreAvailable()) {
       const { upsertFact } = await import('./stores/interface.js');
-      upsertFact({
+      if (!dryRun) upsertFact({
         key: item.key || contentHash,
         value: content,
         content,
@@ -412,7 +432,7 @@ async function consolidateBatch(points, clientId) {
       }
       if (isStoreAvailable()) {
         const { createEvent } = await import('./stores/interface.js');
-        createEvent({
+        if (!dryRun) createEvent({
           content, type: 'event', source_agent: 'consolidation-engine',
           client_id: clientId, category: 'episodic', importance: 'high',
           knowledge_category: 'general', content_hash: contradictionHash, created_at: now,
@@ -546,24 +566,25 @@ async function cleanupOldEvents() {
   return totalExpired;
 }
 
-export function startConsolidationJob() {
+export function startConsolidationJob(options = {}) {
   if (isRunning) {
     return { status: 'skipped', reason: 'Consolidation already running' };
   }
   const jobId = crypto.randomUUID();
-  jobs.set(jobId, { status: 'running', startedAt: new Date().toISOString(), result: null, error: null });
+  const dry = options.dryRun === true;
+  jobs.set(jobId, { status: 'running', startedAt: new Date().toISOString(), dry_run: dry, result: null, error: null });
 
   // Run in background — don't await
-  runConsolidation().then(result => {
-    jobs.set(jobId, { status: consolidationJobStatus(result), startedAt: jobs.get(jobId)?.startedAt, result, error: null });
+  runConsolidation({ dryRun: dry }).then(result => {
+    jobs.set(jobId, { status: consolidationJobStatus(result), startedAt: jobs.get(jobId)?.startedAt, dry_run: dry, result, error: null });
     // Auto-clean jobs older than 1 hour
     setTimeout(() => jobs.delete(jobId), 3_600_000);
   }).catch(err => {
-    jobs.set(jobId, { status: 'failed', startedAt: jobs.get(jobId)?.startedAt, result: null, error: err.message });
+    jobs.set(jobId, { status: 'failed', startedAt: jobs.get(jobId)?.startedAt, dry_run: dry, result: null, error: err.message });
     setTimeout(() => jobs.delete(jobId), 3_600_000);
   });
 
-  return { status: 'started', job_id: jobId };
+  return { status: 'started', job_id: jobId, dry_run: dry };
 }
 
 export function getJob(jobId) {
