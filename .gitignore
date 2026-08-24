@@ -1,6 +1,7 @@
 node_modules/
 .env*
 !.env.example
+.brain_api_key
 *.log
 data/
 tmp/
