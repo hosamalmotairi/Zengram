@@ -242,7 +242,7 @@ export const TOOLS = [
     {
       name: 'brain_consolidate',
       annotations: { title: 'Consolidate memories', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-      description: 'Trigger a memory consolidation run. An LLM analyzes unconsolidated memories to find duplicates to merge, contradictions to flag, connections between memories, and cross-memory insights. Runs automatically on a schedule, but can be triggered manually. Default action "run" is async (returns a job_id you can poll with action="job"). Pass sync=true to block until consolidation completes.',
+      description: 'Trigger a memory consolidation run. An LLM analyzes unconsolidated memories to find duplicates to merge, contradictions to flag, connections between memories, and cross-memory insights. Runs automatically on a schedule, but can be triggered manually. Default action "run" is async (returns a job_id you can poll with action="job"). Pass sync=true to block until consolidation completes. Pass dry_run=true to preview the changes without writing anything.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -254,6 +254,10 @@ export const TOOLS = [
           job_id: {
             type: 'string',
             description: 'For action=job: the job ID returned by an async consolidation trigger',
+          },
+          dry_run: {
+            type: 'boolean',
+            description: 'Preview only: run the full analysis and report exactly what would change (merges, contradictions, connections, expirations) without writing anything. Default: false — a normal run rewrites memories.',
           },
           sync: {
             type: 'boolean',
@@ -509,7 +513,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           const consolidateParams = new URLSearchParams();
           if (args.sync) consolidateParams.set('sync', 'true');
           const consolidateQs = consolidateParams.toString() ? `?${consolidateParams.toString()}` : '';
-          result = await apiRequest(`/consolidate${consolidateQs}`, { method: 'POST' });
+          result = await apiRequest(`/consolidate${consolidateQs}`, {
+            method: 'POST',
+            body: JSON.stringify({ dry_run: args.dry_run === true }),
+          });
         }
         break;
 
