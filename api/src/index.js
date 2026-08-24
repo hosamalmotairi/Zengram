@@ -13,7 +13,7 @@ import { reflectRouter } from './routes/reflect.js';
 import { researchRouter } from './routes/research.js';
 import { collectionsRouter } from './routes/collections.js';
 import { initPgvector, ensureEntityIndex } from './services/pgvector.js';
-import { initEmbeddings, getEmbeddingDimensions } from './services/embedders/interface.js';
+import { initEmbeddings, probeEmbeddings } from './services/embedders/interface.js';
 import { initReranker } from './services/reranker/interface.js';
 import { initStore, isEntityStoreAvailable, loadAllAliases, _getStoreInstance } from './services/stores/interface.js';
 import { initKeywordSearch, getKeywordIndexCount } from './services/keyword-search.js';
@@ -106,14 +106,30 @@ async function probePostgres() {
   }
 }
 
-// getEmbeddingDimensions() throws until initEmbeddings() has completed — a clean
-// "is the provider up?" flag without adding an export to the embedder interface.
-function embeddingsReady() {
-  try {
-    return getEmbeddingDimensions() > 0;
-  } catch {
-    return false;
-  }
+// Probe the embedding provider for real, rather than trusting that
+// initEmbeddings() succeeded at boot: the provider is a separate process
+// (Ollama) that can die long after startup, and a boot-time flag would keep
+// reporting "up" while every search silently degrades to keyword-only.
+//
+// Cached briefly and de-duplicated so a monitor polling /health can't turn into
+// a stream of probes against a struggling provider.
+const EMBEDDING_PROBE_TTL_MS = 5000;
+let embeddingProbe = { at: 0, error: null };
+let embeddingProbeInFlight = null;
+
+// Resolves to an Error when embeddings are down, or null when healthy. Never
+// rejects — the outcome is a value here so concurrent callers sharing the
+// in-flight promise can't produce an unhandled rejection.
+async function probeEmbeddingsCached() {
+  if (Date.now() - embeddingProbe.at < EMBEDDING_PROBE_TTL_MS) return embeddingProbe.error;
+  embeddingProbeInFlight ??= probeEmbeddings()
+    .then(() => null, (err) => err)
+    .then((err) => {
+      embeddingProbe = { at: Date.now(), error: err };
+      embeddingProbeInFlight = null;
+      return err;
+    });
+  return embeddingProbeInFlight;
 }
 
 // Deep health check (no auth) — probes real dependencies so a downed Postgres or
@@ -126,13 +142,16 @@ app.get('/health', async (req, res) => {
   } catch {
     // leave postgres 'down'
   }
-  checks.embeddings = embeddingsReady() ? 'up' : 'down';
+  const embeddingError = await probeEmbeddingsCached();
+  checks.embeddings = embeddingError ? 'down' : 'up';
 
   const healthy = checks.postgres === 'up' && checks.embeddings === 'up';
   res.status(healthy ? 200 : 503).json({
     status: healthy ? 'ok' : 'degraded',
     service: 'zengram',
     checks,
+    // Name the broken dependency — a bare "down" sent us hunting last time.
+    ...(embeddingError && { detail: { embeddings: embeddingError.message } }),
     timestamp: new Date().toISOString(),
   });
 });

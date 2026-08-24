@@ -73,6 +73,21 @@ export async function embed(text, purpose) {
   return provider.embed(input, purpose);
 }
 
+// Live readiness probe for /health. Providers that can be checked cheaply expose
+// ping(); for the rest, a successful initEmbeddings() is the only signal we have,
+// so fall back to the dimensions flag. Throws with a reason on failure so the
+// health endpoint can report *why* embeddings are down.
+export async function probeEmbeddings() {
+  if (!provider) throw new Error('Embedding provider not initialized');
+  if (typeof provider.ping === 'function') {
+    await provider.ping();
+    return;
+  }
+  if (!(provider.getDimensions() > 0)) {
+    throw new Error(`Embedding provider "${PROVIDER}" reported no dimensions`);
+  }
+}
+
 export function getEmbeddingDimensions() {
   if (!provider) throw new Error('Embedding provider not initialized.');
   return provider.getDimensions();
