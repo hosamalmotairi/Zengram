@@ -521,10 +521,15 @@ export async function bumpAccessCounts(pointIds, now, collection) {
   const ids = Array.isArray(pointIds) ? pointIds : [pointIds];
   if (ids.length === 0) return;
   const col = collection || 'shared_memories';
+  // $2 is cast to text at BOTH use sites on purpose. Assigning it bare to the
+  // timestamptz column while also reading it as $2::text made Postgres deduce
+  // two different types for one parameter — the statement failed to plan every
+  // single time ("inconsistent types deduced for parameter $2"), so access
+  // counts silently never incremented. Pin it to text and cast to timestamptz.
   await pool.query(
     `UPDATE memories
        SET access_count = access_count + 1,
-           last_accessed_at = $2,
+           last_accessed_at = $2::text::timestamptz,
            payload = payload || jsonb_build_object(
              'access_count', COALESCE((payload->>'access_count')::int, 0) + 1,
              'last_accessed_at', $2::text
